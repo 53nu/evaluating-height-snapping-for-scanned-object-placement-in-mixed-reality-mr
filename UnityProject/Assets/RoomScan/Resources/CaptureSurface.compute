@@ -1,0 +1,130 @@
+#pragma kernel Capture
+
+Texture2DArray<float> _Depth;
+Texture2D<float4> _Rgb;
+SamplerState sampler_Rgb;
+float4x4 _DepthToWorld;
+float4x4 _WorldToRgb;
+float4 _RgbUv; // center xy, focal scale zw, including sensor crop
+float3 _CaptureOrigin;
+int _Width, _Height, _DepthWidth, _DepthHeight;
+int _FlipRgbY, _UseRgb, _ObjectCapture;
+float4 _ObjectCrop; // centre xz, bottom y, half width
+float _ObjectHeight;
+float _MinDistance, _MaxDistance;
+
+struct Sample { float4 position; float4 normalRadius; float4 color; };
+RWStructuredBuffer<Sample> _Samples;
+
+bool RawWorldAt(float2 uv, out float3 p, out float raw, out float2 texelUv)
+{
+    int2 pixel = clamp(int2(uv*float2(_DepthWidth,_DepthHeight)),0,int2(_DepthWidth-1,_DepthHeight-1));
+    raw = _Depth.Load(int4(pixel,0,0));
+    // Meta's reprojection uses OpenGL-style NDC, independently of Unity's GPU projection.
+    texelUv=(float2(pixel)+.5)/float2(_DepthWidth,_DepthHeight);
+    float4 h=mul(_DepthToWorld,float4(texelUv*2-1,raw*2-1,1));
+    p=h.xyz/h.w;
+    float d=length(p-_CaptureOrigin);
+    return raw>0.00001 && raw<.99999 && abs(h.w)>1e-7 && all(isfinite(p)) && d>=_MinDistance && d<=_MaxDistance;
+}
+
+bool WorldAt(float2 uv, out float3 p)
+{
+    float raw; float2 texelUv;
+    if(!RawWorldAt(uv,p,raw,texelUv)) return false;
+    // Small, edge-aware spatial filter. Do not average across separate depth layers.
+    float range=length(p-_CaptureOrigin), threshold=max(.012,range*.012);
+    float3 sum=p*4; float weight=4, rangeSum=range*4;
+    [unroll] for(int i=0;i<4;i++)
+    {
+        float2 offset=i<2 ? float2(i==0?1:-1,0) : float2(0,i==2?1:-1);
+        float3 q; float qr; float2 quv;
+        if(RawWorldAt(uv+offset/float2(_DepthWidth,_DepthHeight),q,qr,quv))
+        {
+            float neighbourRange=length(q-_CaptureOrigin);
+            float delta=abs(neighbourRange-range);
+            if(delta<threshold)
+            {
+                float w=1-delta/threshold;
+                sum+=q*w;
+                rangeSum+=neighbourRange*w;
+                weight+=w;
+            }
+        }
+    }
+    // Object fusion indexes depth by this pixel, so denoise its depth without shifting the ray.
+    p=_ObjectCapture!=0 ? _CaptureOrigin+(p-_CaptureOrigin)*(rangeSum/(range*weight)) : sum/weight;
+    return true;
+}
+
+bool SameSurface(float3 neighbour,float range,float tolerance)
+{
+    return abs(length(neighbour-_CaptureOrigin)-range)<=tolerance;
+}
+
+float3 SurfaceTangent(float3 p,float3 negative,float3 positive,bool hasNegative,bool hasPositive)
+{
+    if(hasNegative&&hasPositive) return positive-negative;
+    if(hasPositive) return positive-p;
+    return hasNegative?p-negative:float3(0,0,0);
+}
+
+[numthreads(8,8,1)]
+void Capture(uint3 id:SV_DispatchThreadID)
+{
+    if(id.x>=(uint)_Width || id.y>=(uint)_Height) return;
+    uint k=id.y*_Width+id.x;
+    Sample result=(Sample)0;
+    _Samples[k]=result;
+    float2 uv=(float2(id.xy)+.5)/float2(_Width,_Height);
+    float3 rawPoint; float raw; float2 texelUv;
+    if(!RawWorldAt(uv,rawPoint,raw,texelUv)) return;
+    if(_ObjectCapture!=0)
+    {
+        // Keep the ray endpoint for visibility checks, even when it cannot make an object surface.
+        result.position=float4(rawPoint,-1);
+        _Samples[k]=result;
+        float3 local=rawPoint-float3(_ObjectCrop.x,_ObjectCrop.z,_ObjectCrop.y);
+        if(any(abs(local.xz)>_ObjectCrop.w+.012) || local.y<-.005 || local.y>_ObjectHeight+.012) return;
+    }
+    float3 p,px,mx,py,my;
+    if(!WorldAt(uv,p)) return;
+    float range=length(p-_CaptureOrigin), edge=max(.018,range*.02);
+    float2 sx=float2(1.0/_DepthWidth,0),sy=float2(0,1.0/_DepthHeight);
+    bool right=WorldAt(uv+sx,px)&&SameSurface(px,range,edge);
+    bool left=WorldAt(uv-sx,mx)&&SameSurface(mx,range,edge);
+    bool up=WorldAt(uv+sy,py)&&SameSurface(py,range,edge);
+    bool down=WorldAt(uv-sy,my)&&SameSurface(my,range,edge);
+    bool interior=right&&left&&up&&down;
+    if(_ObjectCapture==0&&!interior) return;
+    float3 dx=SurfaceTangent(p,mx,px,left,right),dy=SurfaceTangent(p,my,py,down,up);
+    float3 n=cross(dx,dy);
+    // Never connect across a depth discontinuity. An edge can use an inward-facing pair of neighbours.
+    if(dot(n,n)<1e-12) return;
+    n=normalize(n);
+    if(dot(n,_CaptureOrigin-p)<0) n=-n;
+    float4 colour=float4(.22,.78,.95,_UseRgb==0?1:0);
+    if(_UseRgb!=0)
+    {
+        float3 c=mul(_WorldToRgb,float4(p,1)).xyz;
+        if(c.z>.05)
+        {
+            float2 rgbUv=_RgbUv.xy+c.xy/c.z*_RgbUv.zw;
+            if(all(rgbUv>=0)&&all(rgbUv<=1))
+            {
+                if(_FlipRgbY!=0) rgbUv.y=1-rgbUv.y;
+                // Near a depth edge the two cameras may see opposite sides of the silhouette.
+                colour=float4(_Rgb.SampleLevel(sampler_Rgb,rgbUv,0).rgb,interior?1:.20);
+            }
+        }
+        if(_ObjectCapture==0&&colour.a==0) return;
+    }
+    // Estimate the image-plane footprint at constant depth. Sensor noise must not enlarge the patch.
+    float4 hx=mul(_DepthToWorld,float4(texelUv*2-1+float2(2.0/_Width,0),raw*2-1,1));
+    float4 hy=mul(_DepthToWorld,float4(texelUv*2-1+float2(0,2.0/_Height),raw*2-1,1));
+    float radius=clamp(.55*max(length(hx.xyz/hx.w-rawPoint),length(hy.xyz/hy.w-rawPoint)),.0035,.025);
+    result.position=float4(p,interior?1:.7);
+    result.normalRadius=float4(n,radius);
+    result.color=colour;
+    _Samples[k]=result;
+}
