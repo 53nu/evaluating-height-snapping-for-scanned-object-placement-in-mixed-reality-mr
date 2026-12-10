@@ -48,7 +48,7 @@ namespace RoomScan.Editor
             Directory.CreateDirectory(ScenePath);
             PlayerSettings.companyName="CoursePrototype";
             PlayerSettings.productName="Room Scan Starter";
-            PlayerSettings.bundleVersion="0.37.2";
+            PlayerSettings.bundleVersion="0.38.1";
             PlayerSettings.SetApplicationIdentifier(NamedBuildTarget.Android,"edu.prototype.roomscan");
             PlayerSettings.colorSpace=EditorUserBuildSettings.activeBuildTarget==BuildTarget.Android ? ColorSpace.Linear : ColorSpace.Gamma;
             PlayerSettings.defaultScreenWidth=1440; PlayerSettings.defaultScreenHeight=900;
@@ -234,11 +234,11 @@ namespace RoomScan.Editor
             PlayerSettings.SetScriptingBackend(NamedBuildTarget.Android,ScriptingImplementation.IL2CPP);
             PlayerSettings.SetUseDefaultGraphicsAPIs(BuildTarget.Android,false);
             PlayerSettings.SetGraphicsAPIs(BuildTarget.Android,new[]{GraphicsDeviceType.Vulkan});
-            PlayerSettings.bundleVersion="0.37.2";
-            PlayerSettings.Android.bundleVersionCode=46;
+            PlayerSettings.bundleVersion="0.38.1";
+            PlayerSettings.Android.bundleVersionCode=48;
             Directory.CreateDirectory("../Builds");
             var report=BuildPipeline.BuildPlayer(new BuildPlayerOptions {
-                scenes=new[]{ScenePath+"QuestScan.unity"},locationPathName="../Builds/RoomScanStarter-0.37.2.apk",
+                scenes=new[]{ScenePath+"QuestScan.unity"},locationPathName="../Builds/RoomScanStarter-0.38.1.apk",
                 target=BuildTarget.Android,options=BuildOptions.Development });
             if(report.summary.result!=BuildResult.Succeeded) throw new Exception("Quest build failed: "+report.summary.result);
             Debug.Log("ROOMSCAN_QUEST_BUILD_OK");

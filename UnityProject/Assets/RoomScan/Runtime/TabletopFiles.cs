@@ -1,5 +1,6 @@
 using System;
 using System.IO;
+using System.Globalization;
 using System.IO.Compression;
 using System.Collections.Generic;
 using System.Linq;
@@ -303,6 +304,82 @@ namespace RoomScan
         }
 
         public static bool Finite(Vector3 p)=>float.IsFinite(p.x)&&float.IsFinite(p.y)&&float.IsFinite(p.z);
+
+        public sealed class TestRun
+        {
+            public string Id,Participant,Order,HeightOrder;
+            public DateTime UpdatedAt;
+            public TestRow[] Rows;
+        }
+
+        public sealed class TestRow
+        {
+            public int Number,Grabs,Regrabs,Moves,Turns,Resets,Releases,Snaps;
+            public int? TargetCm;
+            public bool Assisted,HasInputCounts;
+            public double Seconds,VerticalMetres,HorizontalMetres;
+            public double? FirstReleaseSeconds;
+            public int Adjustments=>Grabs+Moves+Turns+Resets;
+        }
+
+        public static TestRun[] ReadTestRuns(string folder)
+        {
+            if(!Directory.Exists(folder)) return Array.Empty<TestRun>();
+            var runs=new List<TestRun>();
+            foreach(string path in Directory.EnumerateFiles(folder,"*.csv"))
+            {
+                try
+                {
+                    var run=ReadTestRun(path);
+                    if(run!=null) runs.Add(run);
+                }
+                catch(IOException e) { Debug.LogWarning(e.Message); }
+                catch(UnauthorizedAccessException e) { Debug.LogWarning(e.Message); }
+            }
+            return runs.OrderByDescending(run=>run.UpdatedAt).ToArray();
+        }
+
+        static TestRun ReadTestRun(string path)
+        {
+            using var reader=new StreamReader(path);
+            var header=reader.ReadLine()?.Split(',');
+            if(header==null) return null;
+            var columns=new Dictionary<string,int>();
+            for(int i=0;i<header.Length;i++) columns[header[i]]=i;
+            var rows=new SortedDictionary<int,TestRow>();
+            var run=new TestRun {Id=Path.GetFileNameWithoutExtension(path),UpdatedAt=File.GetLastWriteTime(path)};
+            string line;
+            while((line=reader.ReadLine())!=null)
+            {
+                string[] values=line.Split(',');
+                string Get(string name)=>columns.TryGetValue(name,out int index)&&index<values.Length?values[index]:"";
+                int Count(string name)=>int.TryParse(Get(name),out int value)?value:0;
+                double? Number(string name)=>double.TryParse(Get(name),NumberStyles.Float,
+                    CultureInfo.InvariantCulture,out double value)&&double.IsFinite(value)?value:null;
+
+                string condition=Get("condition");
+                int trial=Count("trial");
+                var elapsed=Number("elapsed_s");
+                var vertical=Number("vertical_signed_m");
+                var horizontal=Number("horizontal_error_m");
+                if(trial<=0||(condition!="A"&&condition!="B")||!elapsed.HasValue||
+                    !vertical.HasValue||!horizontal.HasValue) continue;
+                run.Participant=Get("participant");
+                run.Order=Get("order");
+                run.HeightOrder=Get("height_order");
+                rows[trial]=new TestRow {
+                    Number=trial,Assisted=condition=="B",Seconds=elapsed.Value,
+                    VerticalMetres=vertical.Value,HorizontalMetres=horizontal.Value,
+                    TargetCm=int.TryParse(Get("target_height_cm"),out int cm)?cm:(int?)null,
+                    HasInputCounts=int.TryParse(Get("grabs"),out int grabs),Grabs=grabs,Regrabs=Count("regrabs"),
+                    Moves=Count("move_actions"),Turns=Count("turn_actions"),Resets=Count("rotation_resets"),
+                    Releases=Count("releases"),Snaps=Count("snaps"),FirstReleaseSeconds=Number("first_release_s")
+                };
+            }
+            if(rows.Count==0) return null;
+            run.Rows=rows.Values.ToArray();
+            return run;
+        }
 
         public static void WriteAtomic(string path,string content)
         {

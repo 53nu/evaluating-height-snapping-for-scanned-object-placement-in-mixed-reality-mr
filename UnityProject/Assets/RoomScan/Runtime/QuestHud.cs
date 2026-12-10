@@ -397,7 +397,7 @@ namespace RoomScan
                 preview.texture=inventoryTextures[i];
             }
             shownThumbnails=thumbnails;
-            string controls=study.TestFlow?"⊙ 왼쪽 이동    Ⓐ 물체 선택    Ⓑ 홈":study.ManagingInventory?
+            string controls=study.TestFlow?"⊙ 왼쪽 이동    Ⓐ 물체 선택    Ⓑ 테스트 기록":study.ManagingInventory?
                 "Ⓐ 선택·해제    Ⓧ 이름 수정    Ⓨ 삭제    Ⓑ 닫기":
                 "⊙ 왼쪽 이동    Ⓐ 배치    ◐ 왼쪽 관리    Ⓑ 홈";
             string page=study.TotalInventoryPages>1?(study.ManagingInventory?"⊙ 오른쪽 페이지":"Ⓧ / Ⓨ 페이지"):"";

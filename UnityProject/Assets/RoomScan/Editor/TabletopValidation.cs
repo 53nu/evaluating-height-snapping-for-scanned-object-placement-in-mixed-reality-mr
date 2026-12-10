@@ -184,25 +184,36 @@ namespace RoomScan.Editor
                 TabletopGeometry.HeightFeedback("바닥",.12f,true,true)=="+12cm"&&
                 TabletopGeometry.HeightFeedback("바닥",0,true,true)=="0cm",
                 "Floor labels use compact signed centimetres above, on, and below the floor");
-            var joystickTrial=new PlacementTrial();
-            joystickTrial.BeginAdjustment(7);joystickTrial.Release(false);joystickTrial.BeginAdjustment(8);
-            Check(joystickTrial.Elapsed(9)==2&&joystickTrial.Regrabs==0,"Stick placement starts timing without adding trigger regrabs");
-            Check(!TabletopGeometry.Assisted(1,1)&&!TabletopGeometry.Assisted(2,2)&&TabletopGeometry.Assisted(2,3)&&
-                TabletopGeometry.Assisted(3,1)&&TabletopGeometry.Assisted(4,2)&&!TabletopGeometry.Assisted(4,4),
-                "Two AB and two BA participant orders");
-            for(int participant=1;participant<=4;participant++)
-            {
-                int first=TabletopGeometry.FloorTrialHeightCm(participant,1);
-                int second=TabletopGeometry.FloorTrialHeightCm(participant,2);
-                Check(((first==0&&second==50)||(first==50&&second==0))&&
-                    first==TabletopGeometry.FloorTrialHeightCm(participant,3)&&
-                    second==TabletopGeometry.FloorTrialHeightCm(participant,4),
-                    "Each condition includes one floor placement and one 50 cm placement");
-            }
+            Check(TabletopGeometry.TrialHeightOrder=="ABAB"&&TabletopGeometry.TrialConditionOrder=="AABB"&&
+                !TabletopGeometry.Assisted(1)&&!TabletopGeometry.Assisted(2)&&
+                TabletopGeometry.Assisted(3)&&TabletopGeometry.Assisted(4)&&
+                TabletopGeometry.FloorTrialHeightCm(1)==0&&TabletopGeometry.FloorTrialHeightCm(2)==50&&
+                TabletopGeometry.FloorTrialHeightCm(3)==0&&TabletopGeometry.FloorTrialHeightCm(4)==50,
+                "ABAB heights repeat once in each condition, starting unassisted");
+            Vector3 nearContact=floorGuide+new Vector3(.02f,.025f,0);
+            Vector3 floorPlacement=placementZone.SnapToFloorAxis(nearContact,floorGuide,0,out bool floorLocked,
+                floorContactRange:TabletopGeometry.TrialFloorContactRange);
+            Vector3 awayFromFloor=floorGuide+new Vector3(.02f,.497f,0);
+            Vector3 raisedPlacement=placementZone.SnapToFloorAxis(awayFromFloor,floorGuide,0,out bool raisedLocked);
+            Check(floorLocked&&floorPlacement==floorGuide&&raisedLocked&&
+                Vector3.Distance(raisedPlacement,floorGuide+Vector3.up*.50f)<1e-5f&&
+                TabletopGeometry.Release(nearContact,floorGuide,false,true)==nearContact,
+                "Assisted movement captures near-floor contact and uses 1 cm steps in air; unassisted stays unchanged");
             var trial=new PlacementTrial();
-            Check(!trial.Started&&!trial.HasReleased,"Require grab and release before completion");
-            trial.Grab(10);trial.Release(false);trial.Grab(13);trial.Release(true);
-            Check(trial.Elapsed(18)==8&&trial.Regrabs==1&&trial.Snaps==1,"First grab timing and regrab counts");
+            Check(!trial.Started,"Idle time does not begin the trial");
+            trial.ObserveSticks(7,true,false,false);
+            trial.ObserveSticks(7.125,true,false,false);
+            trial.ObserveSticks(7.25,false,true,false);
+            trial.ObserveSticks(7.375,false,false,true);
+            trial.Release(7.5,false);
+            trial.Grab(8);
+            trial.Release(8.25,true);
+            Check(trial.Confirm(9.125)==2.125&&trial.Confirm(10)==2.125&&trial.FirstReleaseSeconds==.5&&
+                trial.Adjustments==4&&trial.Moves==1&&trial.Turns==1&&trial.Resets==1&&
+                trial.Grabs==1&&trial.Regrabs==1&&trial.Releases==2&&trial.Snaps==1,
+                "Held controls count once and completion retries preserve the original timestamp");
+            trial.ObserveSticks(11,true,false,false);
+            Check(trial.Moves==2&&trial.Confirm(12)==5,"Further movement restarts a held interval and updates confirmation");
 
             Check(TabletopGeometry.SampleRegion(Vector3.zero,.1f,.2f)!=
                 TabletopGeometry.SampleRegion(new Vector3(-.09f,.09f,.09f),.1f,.2f)&&
@@ -223,6 +234,22 @@ namespace RoomScan.Editor
             string folder=Path.Combine(Path.GetTempPath(),Guid.NewGuid().ToString("N"));
             try
             {
+                string history=Path.Combine(folder,"Trials");
+                TabletopFiles.WriteAtomic(Path.Combine(history,"older.csv"),
+                    "participant,order,trial,condition,elapsed_s,vertical_signed_m,horizontal_error_m,regrabs,snaps\n"+
+                    "P01,AABB,1,A,2.321,-0.02,0.04,1,0\ninvalid\n");
+                TabletopFiles.WriteAtomic(Path.Combine(history,"new.csv"),
+                    "participant,order,trial,condition,elapsed_s,vertical_signed_m,horizontal_error_m,target_height_cm,grabs,move_actions,turn_actions,rotation_resets,first_release_s,height_order\n"+
+                    "P02,AABB,2,A,1.234567,0.001,0.008,50,1,3,2,1,0.123456,ABAB\n"+
+                    "P02,AABB,1,A,2.5,-0.02,0.01,0,1,2,0,0,2.0,ABAB\n");
+                File.SetLastWriteTimeUtc(Path.Combine(history,"older.csv"),DateTime.UtcNow.AddDays(-1));
+                var historyRuns=TabletopFiles.ReadTestRuns(history);
+                Check(historyRuns.Length==2&&historyRuns[0].Order=="AABB"&&historyRuns[0].HeightOrder=="ABAB"&&historyRuns[0].Rows.Length==2&&
+                    historyRuns[0].Rows[0].Number==1&&!historyRuns[0].Rows[1].Assisted&&
+                    historyRuns[0].Rows[1].TargetCm==50&&historyRuns[0].Rows[1].Seconds==1.234567&&
+                    historyRuns[0].Rows[1].FirstReleaseSeconds==.123456&&historyRuns[0].Rows[1].Adjustments==7&&
+                    historyRuns[1].Rows.Length==1&&!historyRuns[1].Rows[0].HasInputCounts&&historyRuns[1].Rows[0].Regrabs==1,
+                    "History reads current and older records, sorted by run recency and trial order");
                 var scan=new TabletopFiles.ObjectScan {
                     id=Guid.NewGuid().ToString("N"),rgb=true,points=new[] {
                         new SurfacePoint {position=bottom,normal=Vector3.up,radius=.007f,color=Color.red,observations=1}

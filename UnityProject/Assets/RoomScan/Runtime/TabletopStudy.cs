@@ -2,6 +2,7 @@ using System;
 using System.Collections.Generic;
 using System.Globalization;
 using System.IO;
+using System.Text;
 using System.Linq;
 using System.Threading.Tasks;
 using UnityEngine;
@@ -21,7 +22,7 @@ namespace RoomScan
         readonly Dictionary<int,ObjectDepthView> depthViews=new Dictionary<int,ObjectDepthView>();
         readonly Dictionary<int,ObjectDepthView> colorViews=new Dictionary<int,ObjectDepthView>();
 
-        enum Stage { Home, Inventory, Rename, DeleteConfirm, ScanPoint, PlacementSurface, Crop, Capture, Review, ScanComplete, Ready, Practice, EdgeSelection, EdgePractice, Measure, Trial, Busy }
+        enum Stage { Home, TestHistory, TestResults, Inventory, Rename, DeleteConfirm, ScanPoint, PlacementSurface, Crop, Capture, Review, ScanComplete, Ready, Practice, EdgeSelection, EdgePractice, Measure, Trial, Busy }
         public enum HomeMode { Scan, Placement, Test }
         Stage stage;
         public bool Active { get; private set; }
@@ -56,16 +57,18 @@ namespace RoomScan
         public float CurrentHeight { get; private set; }
         public Color HeightGuideColor { get; private set; }
         bool SelectingSurface=>stage==Stage.ScanPoint||stage==Stage.PlacementSurface;
+        bool SelectingTestFloor=>stage==Stage.PlacementSurface&&TestFlow;
         bool PlacementSurfacePicker=>stage==Stage.PlacementSurface&&!TestFlow;
         public string StageName=>stage.ToString();
         const int PreviewPointLimit=14000;
+        const int TestHistoryPageSize=4;
         public int PointCount=>(IsScanPreview?cleanPreview??objectMap:objectMap)?.Points.Count??0;
         public int VisiblePointCount=>Display!=null?Display.VisiblePoints:0;
         public int ScanViewCount=>depthViews.Count;
         public Vector4 DepthCrop=>new Vector4(cropBottom.x,cropBottom.z,cropBottom.y,cropHalfWidth);
         public float DepthCropHeight=>cropHeight;
         public int MeshTriangleCount=>asset?.mesh?.Indices.Length/3??0;
-        public bool WantsDepth=>ScansObject||(SelectingSurface||stage==Stage.EdgeSelection)&&!tableDepthPaused;
+        public bool WantsDepth=>ScansObject||(SelectingSurface&&!SelectingTestFloor||stage==Stage.EdgeSelection)&&!tableDepthPaused;
         bool CanSavePartial=>objectMap?.Points.Count>=12&&depthViews.Count>0;
         bool ScanReady=>CanSavePartial&&scanCoverage.Complete;
 
@@ -115,7 +118,7 @@ namespace RoomScan
         Vector3 timedCuePosition;
         float timedCueEnd;
         bool inputArmed,axisLatched,grabWasPlaced;
-        int referenceCm=75,participant=1,trialNumber;
+        int participant=1,trialNumber;
         float cropHalfWidth,cropHeight,nextAxis,nextRefresh,tableDeadline;
         int sizePreset;
         static readonly (string name,float halfWidth,float height)[] CropSizes={
@@ -132,6 +135,9 @@ namespace RoomScan
         int drawnRevision=-1;
         string feedback="",runId,trialCsv;
         PlacementTrial trial;
+        TabletopFiles.TestRun[] testRuns=Array.Empty<TabletopFiles.TestRun>();
+        int historyIndex,resultIndex;
+        bool resultStickLatched;
         ScanAnchorService.ReferenceResult placementAnchor;
         string anchorSpace;
         LineRenderer aim,reticle,box,target,snapGuide,footprint,heightRuler,heightTrail,centreGuide;
@@ -145,10 +151,11 @@ namespace RoomScan
         Texture2D dashTexture;
         readonly Vector3[] corners=new Vector3[8];
         static readonly int[] BoxPath={0,1,2,3,0,4,5,1,5,6,2,6,7,3,7,4};
-        const string CsvHeader="run,participant,order,trial,condition,object_id,rgb,elapsed_s,regrabs,snaps,horizontal_error_m,vertical_error_m,vertical_signed_m,final_x_m,final_y_m,final_z_m,final_yaw_deg,target_x_m,target_z_m,detected_table_y_m,measured_table_y_m,manual_height_cm,support,target_height_cm,target_y_m";
+        const string CsvHeader="run,participant,order,trial,condition,object_id,rgb,elapsed_s,regrabs,snaps,horizontal_error_m,vertical_error_m,vertical_signed_m,final_x_m,final_y_m,final_z_m,final_yaw_deg,target_x_m,target_z_m,detected_table_y_m,measured_table_y_m,manual_height_cm,support,target_height_cm,target_y_m,first_release_s,grabs,move_actions,turn_actions,rotation_resets,releases,adjustments,height_order";
 
         string Root=>Path.Combine(Application.persistentDataPath,"Tabletop");
         string Objects=>Path.Combine(Root,"Objects");
+        string Trials=>Path.Combine(Root,"Trials");
         string LayoutPath=>Path.Combine(Root,"Placement.json");
 
         public void Open()
@@ -165,6 +172,7 @@ namespace RoomScan
             if(next!=Stage.Inventory) thumbnailRequest++;
             surfaceMissed=false;timedCueEnd=0;heightRulerUntil=0;SpatialCue=null;
             if(next==Stage.Home) homeStickLatched=true;
+            if(next==Stage.TestHistory||next==Stage.TestResults) resultStickLatched=true;
             if(next!=Stage.PlacementSurface) reselectingSurface=resumeForAssist=false;
             tableDepthPaused=false;tablePreviewAt=-10;
             Session.InvalidatePendingObservations();
@@ -205,13 +213,25 @@ namespace RoomScan
                     if(down.A)
                     {
                         if(SelectedHomeMode==HomeMode.Scan) StartScan();
+                        else if(TestFlow) _=OpenTestHistory();
                         else _=OpenInventory();
                     }
+                    break;
+                case Stage.TestHistory:
+                    MoveResultSelection(held.LeftAxis.y,testRuns.Length,ref historyIndex);
+                    if(down.B) Go(Stage.Home);
+                    else if(down.X) _=OpenInventory();
+                    else if(down.A&&testRuns.Length>0) ShowTestResults();
+                    break;
+                case Stage.TestResults:
+                    MoveResultSelection(held.LeftAxis.x,testRuns[historyIndex].Rows.Length+1,ref resultIndex);
+                    if(down.B||down.A) Go(Stage.TestHistory);
                     break;
                 case Stage.Inventory:
                     if(down.B)
                     {
                         if(ManagingInventory) { ManagingInventory=false;markedObjects.Clear();feedback=""; }
+                        else if(TestFlow) _=OpenTestHistory();
                         else Go(Stage.Home);
                         break;
                     }
@@ -238,6 +258,16 @@ namespace RoomScan
                         if(reselectingSurface) Go(Stage.Practice);
                         else if(stage==Stage.PlacementSurface) _=OpenInventory(asset?.id);
                         else Go(Stage.Home);
+                        break;
+                    }
+                    if(SelectingTestFloor)
+                    {
+                        if(select||down.A)
+                        {
+                            if(hasRay&&TabletopGeometry.ProjectToHeight(ray,FloorY,out Vector3 floorPoint,3.2f))
+                                SetSupport(floorPoint,true,true);
+                            else feedback="오른쪽 컨트롤러로 바닥을 가리키세요.";
+                        }
                         break;
                     }
                     if(PlacementSurfacePicker&&!reselectingSurface&&down.Y) { _=RestorePlacement();break; }
@@ -332,7 +362,6 @@ namespace RoomScan
                     break;
                 case Stage.Measure:
                     SelectParticipant(held.LeftAxis.x);
-                    if(!supportIsFloor) AdjustReference(held.LeftAxis.y);
                     if(down.B) BeginPlacementSurface("",supportIsFloor);
                     else if(down.A)
                     {
@@ -364,7 +393,7 @@ namespace RoomScan
         void BeginPlacementSurface(string message="",bool startOnFloor=false)
         {
             reselectingSurface=resumeForAssist=false;
-            tableSet=cropSet=false;floorMode=startOnFloor;
+            tableSet=cropSet=false;floorMode=TestFlow||startOnFloor;
             surfaceMode=TabletopGeometry.PlacementSurfaceMode.Automatic;
             if(SelectedHomeMode==HomeMode.Scan) SelectedHomeMode=HomeMode.Placement;
             Go(Stage.PlacementSurface,message);
@@ -416,13 +445,6 @@ namespace RoomScan
             else
                 cropHeight=Mathf.Clamp(cropHeight+Mathf.Sign(axis.y)*.02f,.06f,1.50f);
             nextAxis=Time.unscaledTime+.11f;
-        }
-
-        void AdjustReference(float axis)
-        {
-            if(Mathf.Abs(axis)<.55f||Time.unscaledTime<nextAxis) return;
-            int cm=Mathf.Clamp(referenceCm+(axis>0?1:-1),0,150);
-            referenceCm=cm;nextAxis=Time.unscaledTime+.13f;
         }
 
         void SelectParticipant(float axis)
@@ -521,8 +543,6 @@ namespace RoomScan
                 return;
             }
             tableSet=true;tableTarget=point;supportIsFloor=floor;
-            if(floor) referenceCm=0;
-            else if(referenceCm==0) referenceCm=75;
             if(TestFlow)
             {
                 Go(Stage.Measure);
@@ -724,6 +744,40 @@ namespace RoomScan
             }
         }
 
+        async Task OpenTestHistory(string showRun=null)
+        {
+            Go(Stage.Busy,"실험 기록을 여는 중");
+            try
+            {
+                string folder=Trials;
+                var runs=await Task.Run(()=>TabletopFiles.ReadTestRuns(folder));
+                if(this==null) return;
+                testRuns=runs;
+                historyIndex=showRun==null?0:Mathf.Max(0,Array.FindIndex(runs,run=>run.Id==showRun));
+                Go(Stage.TestHistory);
+                if(showRun!=null&&runs.Length>0&&runs[historyIndex].Id==showRun) ShowTestResults();
+            }
+            catch(Exception e)
+            {
+                if(this!=null) Go(Stage.TestHistory,"기록 조회 실패: "+e.Message);
+            }
+        }
+
+        void ShowTestResults()
+        {
+            resultIndex=0;
+            Go(Stage.TestResults);
+        }
+
+        void MoveResultSelection(float axis,int count,ref int index)
+        {
+            if(Mathf.Abs(axis)<.35f) resultStickLatched=false;
+            if(resultStickLatched||Mathf.Abs(axis)<.60f||count==0) return;
+            resultStickLatched=true;
+            bool forward=stage==Stage.TestHistory?axis<0:axis>0;
+            index=Mathf.Clamp(index+(forward?1:-1),0,count-1);
+        }
+
         async Task OpenInventory(string selectedId=null,bool edited=false,string message="")
         {
             Go(Stage.Busy,"저장본 조회");
@@ -734,7 +788,7 @@ namespace RoomScan
                 if(this==null) return;
                 if(items.Length==0)
                 {
-                    if(TestFlow) Go(Stage.Home,"테스트에 사용할 저장본이 없어요.");
+                    if(TestFlow) Go(Stage.TestHistory,"테스트에 사용할 저장본이 없어요. 홈에서 먼저 스캔하세요.");
                     else if(edited) Go(Stage.Home,message+" 저장본이 없습니다.");
                     else StartScan("저장된 물체가 없어요. 먼저 스캔하세요.");
                     return;
@@ -748,7 +802,7 @@ namespace RoomScan
                 if(this==null) return;
                 Go(Stage.Inventory,message);
             }
-            catch(Exception e) { if(this!=null) Go(Stage.Home,"저장본 조회 실패: "+e.Message); }
+            catch(Exception e) { if(this!=null) Go(TestFlow?Stage.TestHistory:Stage.Home,"저장본 조회 실패: "+e.Message); }
         }
 
         void ReturnToInventory(string message="")
@@ -967,13 +1021,7 @@ namespace RoomScan
         void StartStudy()
         {
             if(!tableSet) { BeginPlacementSurface("",true);return; }
-            referenceY=FloorY+(supportIsFloor?0:referenceCm*.01f);
-            if(Mathf.Abs(referenceY-tableTarget.y)>.16f)
-            {
-                Go(Stage.Measure,supportIsFloor?"선택한 면 높이와 Quest 바닥 설정이 크게 달라요. 바닥을 다시 확인하세요.":
-                    "입력한 높이가 깊이 추정값과 크게 달라요. 줄자 값과 Quest 바닥 설정을 확인하세요.");
-                return;
-            }
+            referenceY=tableTarget.y;
             runId=Guid.NewGuid().ToString("N");trialCsv=null;
             trialNumber=1;startBottom=StartPosition();
             ResetTrial();
@@ -988,9 +1036,10 @@ namespace RoomScan
 
         void ResetTrial(string message="")
         {
-            assisted=TabletopGeometry.Assisted(participant,trialNumber);
+            assisted=TabletopGeometry.Assisted(trialNumber);
             trial=new PlacementTrial();
-            releaseUsed=false;bottom=startBottom;yaw=0;inputArmed=false;
+            releaseUsed=false;bottom=surfaceInput=startBottom;yaw=0;inputArmed=false;
+            surfaceAxisLocked=false;nextHeightPulse=0;
             Go(Stage.Trial,message);
         }
 
@@ -1011,7 +1060,7 @@ namespace RoomScan
             return objectBounds.IntersectRay(localRay,out distance)&&distance<=2.5f;
         }
 
-        void CommitPlacement(bool experiment)
+        void CommitPlacement(bool experiment,double now)
         {
             if(stage==Stage.EdgePractice)
             {
@@ -1028,7 +1077,13 @@ namespace RoomScan
             if(LiveSurfaceSnap) surfaceInput=bottom;
             heightRulerUntil=0;
             grabbing=false;releaseUsed=true;
-            if(experiment) trial.Release(snapped);
+            if(experiment)
+            {
+                trial.Release(now,snapped);
+                if(assisted) feedback=snapped?"보정 높이 "+TabletopGeometry.SignedHeight(bottom.y-tableTarget.y):
+                    "자동 맞춤을 적용하려면 다시 잡아 바닥 원 가까이 옮기세요.";
+                Debug.Log(FormattableString.Invariant($"TABLETOP_TRIAL_RELEASE trial={trialNumber} assisted={assisted} snapped={snapped} heightCm={(bottom.y-tableTarget.y)*100:F2}"));
+            }
             else if(tableSet)
             {
                 float delta=(bottom.y-originalY)*100;
@@ -1040,7 +1095,8 @@ namespace RoomScan
         }
 
         bool ShowsFloorFootprint=>stage==Stage.Practice&&tableSet&&supportIsFloor&&placementFootprint!=null;
-        bool LiveSurfaceSnap=>stage==Stage.Practice&&tableSet&&placementFootprint!=null&&assisted;
+        bool LiveTrialSnap=>stage==Stage.Trial&&assisted&&tableSet&&supportIsFloor&&placementFootprint!=null;
+        bool LiveSurfaceSnap=>LiveTrialSnap||stage==Stage.Practice&&tableSet&&placementFootprint!=null&&assisted;
 
         bool CanSnapHeight()
         {
@@ -1051,7 +1107,9 @@ namespace RoomScan
 
         void UpdateSurfaceAxis(Vector3 requested,bool allowTicks,bool leftHand)
         {
-            Vector3 placed=placementFootprint.SnapToFloorAxis(requested,tableTarget,yaw,out bool snapped,surfaceAxisLocked);
+            float floorContactRange=LiveTrialSnap&&TrialTargetHeightCm==0?TabletopGeometry.TrialFloorContactRange:0;
+            Vector3 placed=placementFootprint.SnapToFloorAxis(requested,tableTarget,yaw,out bool snapped,
+                surfaceAxisLocked,floorContactRange);
             surfaceAxisLocked=snapped;
             bool movingUpOrDown=Mathf.Abs(requested.y-surfaceInput.y)>.0001f;
             int previousCm=TabletopGeometry.FloorStepCm(bottom.y-tableTarget.y);
@@ -1092,6 +1150,7 @@ namespace RoomScan
         void MoveObject(QuestControls.State down,QuestControls.State held,bool hasRay,bool select,Ray ray)
         {
             bool experiment=stage==Stage.Trial;
+            double now=Time.realtimeSinceStartupAsDouble;
             bool edgePractice=stage==Stage.EdgePractice;
             bool surfaceAxis=LiveSurfaceSnap;
             if(down.B)
@@ -1125,7 +1184,7 @@ namespace RoomScan
                     grabStartSurfaceInput=surfaceInput;
                     grabStartAxisLocked=surfaceAxisLocked;
                     grabStartBottom=bottom;grabStartYaw=yaw;grabWasPlaced=releaseUsed;releaseUsed=false;feedback="";timedCueEnd=0;
-                    if(experiment) trial.Grab(Time.realtimeSinceStartupAsDouble);
+                    if(experiment) trial.Grab(now);
                 }
                 else feedback=stage==Stage.Practice?"바닥 다시 설정은 오른쪽 그립을 누르세요.":
                     "물체를 조준한 상태에서 오른 트리거를 누르세요";
@@ -1170,13 +1229,14 @@ namespace RoomScan
                 }
                 bottom.y=tableTarget.y;
                 surfaceInput=bottom;
-                CommitPlacement(false);
+                CommitPlacement(false,now);
                 return;
             }
             float seconds=Mathf.Min(Time.unscaledDeltaTime,.05f);
             Vector3 move=TabletopGeometry.StickMove(held.LeftAxis,Session.Viewer.transform.rotation,seconds);
             Vector3 requested=surfaceAxis?surfaceInput:bottom;
             float turn=down.RightStick?0:TabletopGeometry.StickTurn(held.RightAxis.x,seconds);
+            if(experiment) trial.ObserveSticks(now,move!=Vector3.zero,turn!=0,down.RightStick);
             if(down.RightStick)
             {
                 if(Mathf.Abs(Mathf.DeltaAngle(yaw,0))>.01f) releaseUsed=false;
@@ -1184,7 +1244,6 @@ namespace RoomScan
             }
             if(move!=Vector3.zero||turn!=0)
             {
-                if(experiment) trial.BeginAdjustment(Time.realtimeSinceStartupAsDouble);
                 releaseUsed=false;feedback="";timedCueEnd=0;
                 if(grabbing) grabOffset+=move;
                 else requested+=move;
@@ -1195,7 +1254,7 @@ namespace RoomScan
             else bottom=requested;
             if(grabbing)
             {
-                if(!held.RightTrigger) CommitPlacement(experiment);
+                if(!held.RightTrigger) CommitPlacement(experiment,now);
                 return;
             }
             if(!down.A) return;
@@ -1206,10 +1265,10 @@ namespace RoomScan
                     feedback="왼 스틱으로 옮기거나 오른쪽 검지로 잡아 보세요.";
                     return;
                 }
-                CommitPlacement(experiment);
+                CommitPlacement(experiment,now);
                 return;
             }
-            if(experiment) CompleteTrial();
+            if(experiment) CompleteTrial(now);
             else if(!edgePractice) _=SavePlacement();
         }
 
@@ -1228,22 +1287,22 @@ namespace RoomScan
             feedback="추적이 돌아오면 트리거를 놓고 다시 잡으세요";
         }
 
-        void CompleteTrial()
+        void CompleteTrial(double now)
         {
             float targetY=TrialTargetY;
             float vertical=bottom.y-targetY;
-            string condition=assisted?"B":"A",order=participant<=2?"AABB":"BBAA";
-            string line=FormattableString.Invariant($"{runId},P{participant:00},{order},{trialNumber},{condition},{asset.id},{(asset.rgb?1:0)},{trial.Elapsed(Time.realtimeSinceStartupAsDouble):F3},{trial.Regrabs},{trial.Snaps},{TabletopGeometry.HorizontalDistance(bottom,tableTarget):F4},{Mathf.Abs(vertical):F4},{vertical:F4},{bottom.x:F4},{bottom.y:F4},{bottom.z:F4},{yaw:F2},{tableTarget.x:F4},{tableTarget.z:F4},{tableTarget.y:F4},{referenceY:F4},{referenceCm},{(supportIsFloor?"floor":"table")},{TrialTargetHeightCm},{targetY:F4}");
+            string condition=assisted?"B":"A",order=TabletopGeometry.TrialConditionOrder;
+            string line=FormattableString.Invariant($"{runId},P{participant:00},{order},{trialNumber},{condition},{asset.id},{(asset.rgb?1:0)},{trial.Confirm(now):F6},{trial.Regrabs},{trial.Snaps},{TabletopGeometry.HorizontalDistance(bottom,tableTarget):F4},{Mathf.Abs(vertical):F4},{vertical:F4},{bottom.x:F4},{bottom.y:F4},{bottom.z:F4},{yaw:F2},{tableTarget.x:F4},{tableTarget.z:F4},{tableTarget.y:F4},{referenceY:F4},0,floor,{TrialTargetHeightCm},{targetY:F4},{trial.FirstReleaseSeconds:F6},{trial.Grabs},{trial.Moves},{trial.Turns},{trial.Resets},{trial.Releases},{trial.Adjustments},{TabletopGeometry.TrialHeightOrder}");
             string next=(trialCsv??CsvHeader+"\n")+line+"\n";
-            try { TabletopFiles.WriteAtomic(Path.Combine(Root,"Trials",runId+".csv"),next); }
+            try { TabletopFiles.WriteAtomic(Path.Combine(Trials,runId+".csv"),next); }
             catch(Exception e) { feedback="기록 저장 실패. A로 다시 시도하세요: "+e.Message;return; }
             trialCsv=next;
             Debug.Log($"TABLETOP_TRIAL_SAVED P{participant:00} {trialNumber} {condition}");
-            if(trialNumber==4) _=OpenInventory(asset.id,message:"4회 완료 · 시간과 오차를 저장했습니다.");
+            if(trialNumber==TabletopGeometry.TrialHeightOrder.Length) _=OpenTestHistory(runId);
             else { trialNumber++;ResetTrial("기록했습니다. 다음 시도를 시작하세요"); }
         }
 
-        int TrialTargetHeightCm=>supportIsFloor?TabletopGeometry.FloorTrialHeightCm(participant,trialNumber):0;
+        int TrialTargetHeightCm=>TabletopGeometry.FloorTrialHeightCm(trialNumber);
         float TrialTargetY=>referenceY+TrialTargetHeightCm*.01f;
 
         async Task SavePlacement()
@@ -1311,7 +1370,7 @@ namespace RoomScan
             tableSet=cropSet=false;chosenFloorY=null;
             placementAnchor=null;anchorSpace=null;
             if(stage==Stage.Busy||stage==Stage.Home||stage==Stage.Inventory||stage==Stage.Rename||
-                stage==Stage.DeleteConfirm) return;
+                stage==Stage.DeleteConfirm||stage==Stage.TestHistory||stage==Stage.TestResults) return;
             if(IsScanPreview&&CanSavePartial)
             {
                 Transform viewer=Session.Viewer.transform;
@@ -1456,10 +1515,8 @@ namespace RoomScan
             DrawEdgeReference(edgeSelection,edgePractice,snapPreview);
             if(target.enabled)
             {
-                target.startColor=target.endColor=snapPreview?ReadyColor:TargetColor;
-                Vector3 centre=tableTarget;
-                if(stage==Stage.Trial&&supportIsFloor) centre.y=TrialTargetY;
-                DrawRing(target,centre+Vector3.up*.004f,Vector3.right,Vector3.forward,.055f);
+                target.startColor=target.endColor=snapPreview||LiveTrialSnap&&surfaceAxisLocked?ReadyColor:TargetColor;
+                DrawRing(target,tableTarget+Vector3.up*.004f,Vector3.right,Vector3.forward,.055f);
             }
             snapGuide.enabled=snapPreview&&(edgePractice?(bottom-prospective).sqrMagnitude>.000025f:
                 Mathf.Abs(bottom.y-prospective.y)>.01f);
@@ -1475,7 +1532,7 @@ namespace RoomScan
             footprint.enabled=floorOutline||tableOutline||snapPreview&&baseOutline!=null;
             heightRuler.enabled=LiveSurfaceSnap&&surfaceAxisLocked&&Time.unscaledTime<heightRulerUntil&&
                 heightEnd.y>projection.y&&(!tableOutline||tableHeightMode!=TabletopGeometry.TableHeightMode.FloorToTable);
-            centreGuide.enabled=(tableOutline||floorOutline&&LiveSurfaceSnap&&surfaceAxisLocked)&&
+            centreGuide.enabled=(tableOutline||(floorOutline||LiveTrialSnap)&&LiveSurfaceSnap&&surfaceAxisLocked)&&
                 Mathf.Abs(heightEnd.y-projection.y)>.001f;
             heightTrail.enabled=false;
             if(centreGuide.enabled)
@@ -1493,7 +1550,7 @@ namespace RoomScan
                 for(int i=0;i<baseOutline.Length;i++)
                     footprint.SetPosition(i,outlineOrigin+rotation*new Vector3(baseOutline[i].x,0,baseOutline[i].y));
             }
-            if(stage==Stage.Practice) DrawPlacementHeight(rotation,outlineColor,projection,heightEnd);
+            if(stage==Stage.Practice||LiveTrialSnap&&surfaceAxisLocked) DrawPlacementHeight(rotation,outlineColor,projection,heightEnd);
             if(!floorOutline&&!tableOutline&&snapPreview)
             {
                 string cue=edgePractice?(snapToEdgeLine?"선에 맞춤":"선 높이에 맞춤"):
@@ -1603,6 +1660,10 @@ namespace RoomScan
                     return "<b><size=32>모드 선택</size></b>";
                 case Stage.Inventory:
                     return $"<b><size=32>{(TestFlow?"테스트용 물체 선택":ManagingInventory?$"저장본 관리 · {MarkedCount}개 선택":"저장한 물체")}</size></b>   <size=21>{InventoryPage+1} / {TotalInventoryPages}</size>";
+                case Stage.TestHistory:
+                    return TestHistoryGuide();
+                case Stage.TestResults:
+                    return TestResultsGuide();
                 case Stage.Rename:
                     return GuideText("저장본 관리",pendingObjectIds.Length==1?"이름 수정":"공통 이름 수정","","",
                         pendingObjectIds.Length>1?"목록 순서대로 번호를 붙여요.":"");
@@ -1614,9 +1675,9 @@ namespace RoomScan
                     string surface=SurfaceChoice;
                     return GuideText((scan?"스캔 / 지점":TestFlow?"테스트 / 놓을 면":"배치 / 놓을 면")+"  ·  "+surface,
                         scan?"물체 밑면 중앙":reselectingSurface?"바닥 다시 설정":surface+" 지정",
-                        lookingForTable?"":scan?"◒  지점 선택":reselectingSurface?"◒  감지한 면 확정":"◒  면 선택",
+                        SelectingTestFloor?"◒  목표 지점 선택":lookingForTable?"":scan?"◒  지점 선택":reselectingSurface?"◒  감지한 면 확정":"◒  면 선택",
                         !controllerTracked?"오른쪽 컨트롤러 추적 대기":CanUseTrackingFloor&&surfaceMissed?"Ⓐ  Quest 바닥 높이 사용":"",
-                        scan?"Ⓧ 면 전환   Ⓑ 홈":TestFlow?"Ⓧ 면 전환   Ⓑ 목록":reselectingSurface?
+                        scan?"Ⓧ 면 전환   Ⓑ 홈":TestFlow?"Ⓑ  물체 목록":reselectingSurface?
                         "Ⓧ  면 전환   Ⓑ  취소":"Ⓧ 면 전환   Ⓨ 복원   ◐ 왼쪽 모서리   Ⓑ 목록");
                 case Stage.Crop:
                     return GuideText("스캔 / 영역", $"{cropHalfWidth*200:F0} × {cropHeight*100:F0} cm  ·  {CropSizes[sizePreset].name}",
@@ -1642,9 +1703,9 @@ namespace RoomScan
                         "⊙ 왼쪽  높이·좌우      ⊙ 오른쪽  회전      ◉  초기화",
                         "Ⓨ  맞춤 전환      Ⓧ  선 다시 지정      Ⓑ  메뉴");
                 case Stage.Measure:
-                    return GuideText($"테스트 / P{participant:00}  ·  {(participant<=2?"A A B B":"B B A A")}",
-                        supportIsFloor?$"바닥 기준 0 / {TabletopGeometry.RaisedTrialHeightCm} cm":$"상판 실측  {referenceCm} cm","Ⓐ  실험 시작",
-                        supportIsFloor?"⊙ 왼쪽  참가자 ↔":"⊙ 왼쪽  높이 ↕ · 참가자 ↔","Ⓑ  놓을 면 다시 지정");
+                    return GuideText($"테스트 / P{participant:00}  ·  A B A B","Ⓐ  실험 시작","",
+                        $"A  0 cm  ·  B  {TabletopGeometry.RaisedTrialHeightCm} cm\n비보조 배치 2회 → 자동 높이 맞춤 2회",
+                        "⊙ 왼쪽  참가자 ↔   Ⓑ  바닥 다시 지정");
                 case Stage.Trial:
                 case Stage.Practice:
                     return PlacementGuide();
@@ -1653,10 +1714,67 @@ namespace RoomScan
             }
         }
 
+        string TestHistoryGuide()
+        {
+            if(testRuns.Length==0)
+                return GuideText("테스트","이전 실험 결과","Ⓧ  새 실험","저장된 결과가 없습니다.","Ⓑ  홈");
+
+            int start=historyIndex/TestHistoryPageSize*TestHistoryPageSize;
+            int end=Mathf.Min(start+TestHistoryPageSize,testRuns.Length);
+            var rows=new StringBuilder();
+            for(int i=start;i<end;i++)
+            {
+                var run=testRuns[i];
+                int total=Mathf.Max(TabletopGeometry.TrialHeightOrder.Length,run.Order.Length);
+                if(i>start) rows.AppendLine();
+                if(i==historyIndex) rows.Append("<b>");
+                rows.Append($"{(i==historyIndex?"▶":"　")}  {run.UpdatedAt:MM.dd HH:mm}  ·  {run.Participant}  ·  {RunOrder(run)}  ·  {run.Rows.Length}/{total}회");
+                if(i==historyIndex) rows.Append("</b>");
+            }
+            return GuideText($"테스트 / {historyIndex+1} / {testRuns.Length}","이전 실험 결과","",rows.ToString(),
+                "⊙ 왼쪽  목록 ↕   Ⓐ  결과 열기   Ⓧ  새 실험   Ⓑ  홈");
+        }
+
+        static string RunOrder(TabletopFiles.TestRun run)=>string.IsNullOrEmpty(run.HeightOrder)?run.Order:run.HeightOrder;
+
+        string TestResultsGuide()
+        {
+            var run=testRuns[historyIndex];
+            string label=$"테스트 / {run.Participant}  ·  {RunOrder(run)}  ·  {run.UpdatedAt:MM.dd HH:mm}";
+            string controls="⊙ 왼쪽  요약·시도 ↔   Ⓐ  ·  Ⓑ  목록";
+            if(resultIndex==0)
+            {
+                var rows=new StringBuilder("시도     완료 시간     높이 오차     조작");
+                foreach(var row in run.Rows)
+                {
+                    string adjustments=row.HasInputCounts?$"{row.Adjustments}회":"—";
+                    string mode=row.Assisted?"자동":"비보조";
+                    string targetHeight=row.TargetCm.HasValue?$" {row.TargetCm.Value}cm":"";
+                    rows.Append(FormattableString.Invariant(
+                        $"\n{row.Number} {mode}{targetHeight}   ·   {row.Seconds:F3} s   ·   {Math.Abs(row.VerticalMetres)*100:F2} cm   ·   {adjustments}"));
+                }
+                return GuideText(label,$"{run.Rows.Length}회 배치 결과","",rows.ToString(),controls);
+            }
+
+            var selected=run.Rows[resultIndex-1];
+            string height=selected.TargetCm.HasValue?$"  ·  목표 {selected.TargetCm.Value} cm":"";
+            string title=$"{selected.Number}회  {(selected.Assisted?"자동 높이 맞춤":"비보조 배치")}{height}";
+            string first=selected.FirstReleaseSeconds is double seconds?
+                FormattableString.Invariant($"  ·  첫 놓기 {seconds:F3} s"):"";
+            string detail=FormattableString.Invariant($"완료 {selected.Seconds:F3} s{first}\n높이 오차 {selected.VerticalMetres*100:+0.00;-0.00;0.00} cm  ·  수평 오차 {selected.HorizontalMetres*100:F2} cm");
+            if(selected.HasInputCounts)
+            {
+                detail+=$"\n조작 {selected.Adjustments}회  ·  이동 {selected.Moves} · 회전 {selected.Turns} · 초기화 {selected.Resets}";
+                detail+=$"\n잡기 {selected.Grabs} · 다시 잡기 {selected.Regrabs} · 놓기 {selected.Releases} · 맞춤 {selected.Snaps}";
+            }
+            else detail+=$"\n다시 잡기 {selected.Regrabs}회  ·  맞춤 {selected.Snaps}회";
+            return GuideText(label,title,"",detail,controls);
+        }
+
         string PlacementGuide()
         {
             bool experiment=stage==Stage.Trial;
-            string label=experiment?$"테스트 / {trialNumber} / 4  ·  {Condition()}":$"배치 / {(assisted?"자동 높이 맞춤":"자유 배치")}";
+            string label=experiment?$"테스트 / {trialNumber} / {TabletopGeometry.TrialHeightOrder.Length}  ·  {Condition()}":$"배치 / {(assisted?"자동 높이 맞춤":"자유 배치")}";
             string secondary=experiment?"Ⓑ  다시 시작":"◐ 오른쪽  바닥 다시 설정   Ⓨ 모드 전환   Ⓑ 메뉴";
             if(!experiment&&assisted&&tableSet&&supportIsFloor) secondary="Ⓧ 바닥      "+secondary;
             if(!experiment&&tableSet&&!supportIsFloor) secondary="Ⓧ "+TableHeightName+"\n"+secondary;
@@ -1664,6 +1782,8 @@ namespace RoomScan
             if(experiment&&supportIsFloor) title=$"목표 높이 {TrialTargetHeightCm} cm";
             string action=grabbing?"◒ 떼기  배치":releaseUsed?(experiment?"Ⓐ  완료":"Ⓐ  위치 저장"):"Ⓐ  놓기";
             string controls=releaseUsed?"": "⊙ 왼쪽  높이·좌우      ⊙ 오른쪽  회전      ◉  초기화";
+            if(LiveTrialSnap&&!releaseUsed)
+                controls+="\n"+(surfaceAxisLocked?"축 맞춤 · 높이 1 cm 단위":"물체를 바닥 원 가까이 옮기세요.");
             return GuideText(label,title,action,controls,secondary);
         }
 
@@ -1678,7 +1798,7 @@ namespace RoomScan
             return text;
         }
 
-        string Condition()=>assisted?"B 높이 맞춤":"A 자유 배치";
+        string Condition()=>assisted?"자동 높이 맞춤":"비보조 배치";
 
         void OnDestroy()
         {

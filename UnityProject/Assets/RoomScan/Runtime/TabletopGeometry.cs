@@ -7,6 +7,9 @@ namespace RoomScan
     {
         public const float SnapRange=.20f;
         public const float StartingHeight=.12f;
+        public const float TrialFloorContactRange=.03f;
+        public const string TrialHeightOrder="ABAB";
+        public const string TrialConditionOrder="AABB";
         public const int RaisedTrialHeightCm=50;
         public const float SupportRadius=.18f;
         public const float ObjectCellSize=.008f;
@@ -279,7 +282,8 @@ namespace RoomScan
                 secondBuffer=new Vector2[firstBuffer.Length];
             }
 
-            public Vector3 SnapToFloorAxis(Vector3 requested,Vector3 floor,float yaw,out bool snapped,bool alreadySnapped=false)
+            public Vector3 SnapToFloorAxis(Vector3 requested,Vector3 floor,float yaw,out bool snapped,
+                bool alreadySnapped=false,float floorContactRange=0)
             {
                 float centreReach=alreadySnapped?.09f:.06f;
                 float minOverlap=alreadySnapped?.30f:.45f;
@@ -287,7 +291,9 @@ namespace RoomScan
                 Vector3 localOffset=Quaternion.AngleAxis(-yaw,Vector3.up)*(requested-floor);
                 snapped=HorizontalDistance(requested,floor)<=centreReach||Fits(localOffset,Vector3.zero,0,minOverlap);
                 if(!snapped) return requested;
-                return new Vector3(floor.x,floor.y+FloorStepCm(requested.y-floor.y)*.01f,floor.z);
+                float height=requested.y-floor.y;
+                int step=height<=floorContactRange?0:FloorStepCm(height);
+                return new Vector3(floor.x,floor.y+step*.01f,floor.z);
             }
 
             public bool Fits(Vector3 bottom,Vector3 target,float yaw,float requiredOverlap=.60f)
@@ -373,8 +379,9 @@ namespace RoomScan
         public static string SignedHeight(float metres)
             =>Mathf.RoundToInt(metres*100).ToString("+0;-0;0",System.Globalization.CultureInfo.InvariantCulture)+"cm";
 
-        public static int FloorTrialHeightCm(int participant,int trial)
-            =>(participant+trial)%2==0?0:RaisedTrialHeightCm;
+        public static bool Assisted(int trial)=>TrialConditionOrder[trial-1]=='B';
+
+        public static int FloorTrialHeightCm(int trial)=>TrialHeightOrder[trial-1]=='B'?RaisedTrialHeightCm:0;
 
         public static string HeightFeedback(string surface,float deltaMetres,bool assisted,bool snapped)
         {
@@ -385,31 +392,57 @@ namespace RoomScan
                 $"{surface}보다 {Mathf.Abs(cm):F0} cm {(cm>0?"위":"아래")}";
         }
 
-        public static bool Assisted(int participant,int trial)=>(participant<=2)==(trial>=3);
     }
 
     public sealed class PlacementTrial
     {
-        double firstGrab=-1;
-        int releases;
+        double startedAt=-1,confirmedAt=-1;
+        bool moving,turning;
+        public int Grabs { get; private set; }
         public int Regrabs { get; private set; }
+        public int Releases { get; private set; }
         public int Snaps { get; private set; }
-        public bool Started=>firstGrab>=0;
-        public bool HasReleased=>releases>0;
-        public double Elapsed(double now)=>now-firstGrab;
+        public int Moves { get; private set; }
+        public int Turns { get; private set; }
+        public int Resets { get; private set; }
+        public double FirstReleaseSeconds { get; private set; }
+        public bool Started=>startedAt>=0;
+        public int Adjustments=>Grabs+Moves+Turns+Resets;
 
-        public void BeginAdjustment(double now) { if(!Started) firstGrab=now; }
+        void BeginAdjustment(double now)
+        {
+            if(!Started) startedAt=now;
+            confirmedAt=-1;
+        }
+
+        public void ObserveSticks(double now,bool move,bool turn,bool reset)
+        {
+            if(move&&!moving) Moves++;
+            if(turn&&!turning) Turns++;
+            if(reset) Resets++;
+            if(move||turn||reset) BeginAdjustment(now);
+            moving=move;turning=turn;
+        }
 
         public void Grab(double now)
         {
-            if(HasReleased) Regrabs++;
+            Grabs++;
+            if(Releases>0) Regrabs++;
             BeginAdjustment(now);
         }
 
-        public void Release(bool snapped)
+        public void Release(double now,bool snapped)
         {
-            releases++;
+            if(Releases==0) FirstReleaseSeconds=now-startedAt;
+            Releases++;
             if(snapped) Snaps++;
+            confirmedAt=-1;
+        }
+
+        public double Confirm(double now)
+        {
+            if(confirmedAt<0) confirmedAt=now;
+            return confirmedAt-startedAt;
         }
     }
 }
