@@ -6,7 +6,7 @@ Quest 3S에서 실물 물체를 스캔해 색상 메시를 만들고, 저장한 
 
 ## Quest 3S APK
 
-[APK v0.38.1 다운로드](https://github.com/53nu/quest-mr-object-placement/releases/download/v0.38.1/RoomScanStarter-0.38.1.apk)로 설치 파일을 받습니다. Quest에서 개발자 모드를 켠 뒤 USB 디버깅을 허용하고, 다운로드한 파일이 있는 위치에서 아래 명령을 실행합니다.
+[APK v0.38.1 다운로드](https://github.com/53nu/evaluating-height-snapping-for-scanned-object-placement-in-mixed-reality-mr/releases/download/v0.38.1/RoomScanStarter-0.38.1.apk)로 설치 파일을 받습니다. Quest에서 개발자 모드를 켠 뒤 USB 디버깅을 허용하고, 다운로드한 파일이 있는 위치에서 아래 명령을 실행합니다.
 
 ```sh
 adb install -r RoomScanStarter-0.38.1.apk
