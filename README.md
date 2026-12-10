@@ -1,6 +1,6 @@
 ![Quest 3S MR 물체 스캔과 높이 맞춤 연구 포스터](docs/poster.png)
 
-# Quest MR Object Placement
+# Evaluating Height Snapping for Scanned Object Placement in Mixed Reality(MR)
 
 Quest 3S에서 실물 물체를 스캔해 색상 메시를 만들고, 저장한 모델을 실물 크기로 혼합현실에 배치하는 연구 프로토타입입니다. 같은 모델을 비보조로 놓는 경우와 1 cm 높이 스냅을 적용하는 경우를 비교할 수 있습니다. 포스터의 실험 표는 스냅이 적용된 4세션의 배치 16시도를 집계한 값입니다.
 
